@@ -2,7 +2,9 @@
 
 基于 [wg-easy/wg-easy](https://github.com/wg-easy/wg-easy) 的个人 VPN Fork，保留完整上游源码与 AGPL-3.0-only 许可证。
 
-**本项目的部署入口： [中文使用说明](README.cvpn.md) · [配置模板](deploy/.env.example) · [Compose 配置](deploy/compose.yaml)。**
+**本项目的部署入口：**
+- **Google Cloud + Clash Verge 订阅方案（推荐中国大陆直连）**：[外部资源清单](docs/gcp-resources.md) · [GCP 部署与导入手册](docs/gcp-clash-deploy.md) · [Compose 配置](deploy/gcp-proxy/compose.yaml)
+- **WireGuard（`wg-easy`）传统 VPN 方案**：[中文使用说明](README.cvpn.md) · [配置模板](deploy/.env.example) · [Compose 配置](deploy/compose.yaml)
 
 服务器地址和初始化信息填写在本地 `deploy/.env`，不提交 Git。默认使用官方固定版本镜像，也支持自行构建 Fork 源码。
 

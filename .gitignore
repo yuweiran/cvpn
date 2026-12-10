@@ -12,3 +12,4 @@ docs/.cache
 /deploy/backups/
 /deploy/clients/
 /deploy/data/
+/deploy/gcp-proxy/runtime/

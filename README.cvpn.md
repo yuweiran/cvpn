@@ -16,11 +16,15 @@
 
 | 路径 | 用途 |
 |---|---|
-| `deploy/compose.yaml` | 本项目使用的部署配置 |
-| `deploy/.env.example` | 可提交的参数模板 |
-| `deploy/.env` | 自己的配置，不提交 Git |
-| `scripts/cvpn.ps1` | Windows PowerShell 管理脚本 |
-| `scripts/cvpn.sh` | Linux Bash 管理脚本 |
+| `docs/gcp-resources.md` | **GCP + Clash Verge 方案**：除本项目与 GCP 外的外部资源准备清单与费用避坑 |
+| `docs/gcp-clash-deploy.md` | **GCP + Clash Verge 方案**：从零部署 `sing-box`（VLESS + REALITY）与导入 Clash Verge 手册 |
+| `deploy/gcp-proxy/` | **GCP + Clash Verge 方案**：Compose 配置、`.env.example` 与 Cloudflare Worker 订阅托管脚本 |
+| `scripts/gcp-proxy.sh` / `.ps1` | **GCP + Clash Verge 方案**：Linux 服务端运维脚本与 Windows 拉取/校验脚本 |
+| `deploy/compose.yaml` | WireGuard（`wg-easy`）部署配置 |
+| `deploy/.env.example` | WireGuard（`wg-easy`）可提交的参数模板 |
+| `deploy/.env` | WireGuard（`wg-easy`）本地配置，不提交 Git |
+| `scripts/cvpn.ps1` | WireGuard（`wg-easy`）Windows PowerShell 管理脚本 |
+| `scripts/cvpn.sh` | WireGuard（`wg-easy`）Linux Bash 管理脚本 |
 | `scripts/sync-fork.ps1` | 本地 Git 元数据与远程 Fork 的同步脚本 |
 | `src/` | 上游完整前后端源码 |
 | `Dockerfile` | 从 Fork 源码构建镜像 |
