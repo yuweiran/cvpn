@@ -19,7 +19,7 @@
 ## 二、在 Google Cloud 创建虚拟机与防火墙
 
 ### 1. 先设置预算告警（强烈建议）
-在 GCP 控制台左上角导航菜单进入 **结算（Billing）**，先确认当前项目已关联结算账号并进入该结算账号页面，然后在左侧栏 **费用管理（Cost management） -> 预算和提醒（Budgets & alerts）**（或直接在顶部搜索栏搜 `预算和提醒` / `Budgets & alerts`，或打开 <https://console.cloud.google.com/billing/budgets>），创建一条月度预算提醒（例如 $5 或 $10，勾选 50% / 90% / 100% 邮件提醒）。
+在 GCP 控制台左上角导航菜单进入 **结算（Billing）**，先确认当前项目已关联结算账号并进入该结算账号页面，然后在左侧栏进入 **费用控制 -> 预算和上限**（或旧版界面 **费用管理 -> 预算和提醒**，直达链接：<https://console.cloud.google.com/billing/budgets>）。点击 **新建**，在第 1 步「定义」选择 **仅提醒（适用于所有服务）**（不要选“强制执行支出上限”，后者不支持 Compute Engine），范围保持所有项目与所有服务，设置月度金额（例如 $5 或 $10）并勾选邮件提醒即可。
 
 ### 2. 创建 GCE Linux 虚拟机（控制台操作）
 进入 **Compute Engine -> VM 实例 -> 创建实例**：
@@ -72,12 +72,28 @@
 
 在 GCP 控制台点击该 VM 的 **SSH** 按钮登录（或在本地用 `gcloud compute ssh` / `ssh` 登录）。
 
-### 1. 安装 Docker Engine 与 Compose 插件
+### 1. 安装 Docker Engine 与开启 BBR + Swap（推荐）
 ```bash
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl git
 curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER"
+
+# 开启 Linux TCP BBR 拥塞控制（显著改善跨境 TCP 速度与抗丢包抖动）
+sudo tee /etc/sysctl.d/99-cvpn-bbr.conf >/dev/null <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+sudo sysctl --system
+
+# 为 1 GB 内存的 e2-micro 添加 1 GB Swap（防止系统自动更新导致内存吃满假死）
+if [[ ! -f /swapfile ]]; then
+  sudo fallocate -l 1G /swapfile
+  sudo chmod 600 /swapfile
+  sudo mkswap /swapfile
+  sudo swapon /swapfile
+  echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null
+fi
 ```
 执行完毕后，**退出并重新登录 SSH** 使 `docker` 用户组权限生效（或后续命令前加 `sudo`）。可用 `docker compose version` 确认安装成功。
 
