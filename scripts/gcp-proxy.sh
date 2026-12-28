@@ -34,6 +34,7 @@ Actions:
   logs                       Follow container logs
   export-info [--show-secrets]
                              Show Clash Verge import commands and subscription details
+  export-node                Print client-only node fields (no private key) for multi-node merging
 EOF
 }
 
@@ -509,7 +510,8 @@ do_up() {
   fi
   do_render
   check_singbox_config
-  compose_cmd up -d --remove-orphans
+  # Force recreate so sing-box and Caddy always reload newly rendered configs/keys.
+  compose_cmd up -d --force-recreate --remove-orphans
 }
 
 do_export_info() {
@@ -567,6 +569,21 @@ do_export_info() {
   fi
 }
 
+do_export_node() {
+  load_env
+  validate_env "true"
+  load_secrets
+  validate_secrets
+
+  printf 'NODE_NAME=%s\n' "$NODE_NAME"
+  printf 'SERVER_HOST=%s\n' "$SERVER_HOST"
+  printf 'PROXY_PORT=%s\n' "$PROXY_PORT"
+  printf 'UUID=%s\n' "$UUID"
+  printf 'REALITY_SNI=%s\n' "$REALITY_SNI"
+  printf 'REALITY_PUBLIC_KEY=%s\n' "$REALITY_PUBLIC_KEY"
+  printf 'REALITY_SHORT_ID=%s\n' "$REALITY_SHORT_ID"
+}
+
 case "$action" in
   init)
     do_init
@@ -607,6 +624,9 @@ case "$action" in
     ;;
   export-info)
     do_export_info "$@"
+    ;;
+  export-node)
+    do_export_node
     ;;
   -h|--help|help)
     usage

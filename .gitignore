@@ -13,3 +13,4 @@ docs/.cache
 /deploy/clients/
 /deploy/data/
 /deploy/gcp-proxy/runtime/
+/deploy/gcp-proxy/fleet.conf

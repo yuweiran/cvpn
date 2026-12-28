@@ -18,8 +18,9 @@
 |---|---|
 | `docs/gcp-resources.md` | **GCP + Clash Verge 方案**：除本项目与 GCP 外的外部资源准备清单与费用避坑 |
 | `docs/gcp-clash-deploy.md` | **GCP + Clash Verge 方案**：从零部署 `sing-box`（VLESS + REALITY）与导入 Clash Verge 手册 |
-| `deploy/gcp-proxy/` | **GCP + Clash Verge 方案**：Compose 配置、`.env.example` 与 Cloudflare Worker 订阅托管脚本 |
-| `scripts/gcp-proxy.sh` / `.ps1` | **GCP + Clash Verge 方案**：Linux 服务端运维脚本与 Windows 拉取/校验脚本 |
+| `deploy/gcp-proxy/` | **GCP + Clash Verge 方案**：Compose 配置、`.env.example`、`fleet.example.conf` 与 Cloudflare Worker 托管脚本 |
+| `scripts/gcp-proxy.sh` / `.ps1` | **GCP + Clash Verge 单节点**：Linux 服务端运维脚本与 Windows 拉取/校验脚本 |
+| `scripts/gcp-fleet.sh` | **GCP + Clash Verge 多节点**：Cloud Shell 一键建机、批量部署、合并多节点订阅与安全删机释放 IP |
 | `deploy/compose.yaml` | WireGuard（`wg-easy`）部署配置 |
 | `deploy/.env.example` | WireGuard（`wg-easy`）可提交的参数模板 |
 | `deploy/.env` | WireGuard（`wg-easy`）本地配置，不提交 Git |

@@ -79,10 +79,11 @@ sudo apt-get install -y ca-certificates curl git
 curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER"
 
-# 开启 Linux TCP BBR 拥塞控制（显著改善跨境 TCP 速度与抗丢包抖动）
+# 开启 Linux TCP BBR 拥塞控制（同时显式保留 ip_forward=1，避免 sysctl --system 重置 Docker 转发）
 sudo tee /etc/sysctl.d/99-cvpn-bbr.conf >/dev/null <<'EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+net.ipv4.ip_forward = 1
 EOF
 sudo sysctl --system
 
@@ -262,3 +263,53 @@ bash scripts/gcp-proxy.sh export-info
    - 将 `deploy/gcp-proxy/.env` 中的 `SING_BOX_IMAGE` 锁定为对应稳定标签（如 `ghcr.io/sagernet/sing-box:v1.14.8`），避免后续拉取意外引入不兼容变更。
 4. **停用不再使用时的防扣费提醒**
    - 仅仅在 GCP 控制台“停止（Stop）”虚拟机，**硬盘存储与已预留的静态公网 IPv4 仍会继续计费**（闲置静态 IP 费用甚至高于挂载中）。彻底停用时，请同时删除 VM 并在 **VPC 网络 -> IP 地址** 中释放不再使用的静态外部 IP。
+
+---
+
+## 七、多节点集群一键部署（东京 + 多个美国节点合并订阅）
+
+如果你想在 Google Cloud 上同时运行多台区域节点（例如 **东京 + 美西洛杉矶 + 美西俄勒冈 + 美东**），并自动合并成**同一份多节点 `clash-verge.yaml`**（含 `自动选择`、`美国节点`、`AI 专用` 策略组），无需手动一台台创建虚拟机，直接在 **GCP Cloud Shell** 中使用 `scripts/gcp-fleet.sh` 即可。
+
+### 1. 在 Cloud Shell 初始化多节点清单
+```bash
+if [ ! -d ~/cvpn/.git ]; then
+  git clone https://github.com/yuweiran/cvpn.git ~/cvpn
+else
+  git -C ~/cvpn pull --ff-only
+fi
+cd ~/cvpn
+bash scripts/gcp-fleet.sh init
+```
+
+默认模板 `deploy/gcp-proxy/fleet.example.conf` 已预置 4 台节点（复制为本地不提交的 `deploy/gcp-proxy/fleet.conf`）：
+- `cvpn-gcp`（`asia-northeast1-b` / `JP-东京`，已存在时自动复用不重建）
+- `cvpn-us-la`（`us-west2-a` / `US-洛杉矶`）
+- `cvpn-us-or`（`us-west1-b` / `US-俄勒冈`，永久免费区）
+- `cvpn-us-east`（`us-east1-b` / `US-美东`，永久免费区）
+
+### 2. 一键建机、部署并合并导出 Clash Verge 配置
+```bash
+# 1) 自动确保 443 防火墙存在，仅创建尚未存在的 VM + STANDARD 静态 IP + 30GB 标准盘
+bash scripts/gcp-fleet.sh provision
+
+# 2) 自动逐台安装 Docker、开启 BBR + ip_forward=1、添加 1G Swap、部署 sing-box 并外网自检 443
+bash scripts/gcp-fleet.sh deploy
+
+# 3) 自动拉取全部节点信息并合并生成一份多节点 ~/clash-verge.yaml
+bash scripts/gcp-fleet.sh build-sub
+```
+
+运行完 `build-sub` 后，点击 Cloud Shell 右上角 **`⋮` -> 下载（Download）**，输入 **`clash-verge.yaml`** 下载到本机，拖进 Clash Verge 替换旧配置即可看到全部 4 个节点与 `自动选择` / `美国节点` / `AI 专用` 策略组。
+
+> - 如果某个可用区临时缺 `e2-micro` 库存，`provision` 会自动清理刚申请的闲置静态 IP 并提示你把 `deploy/gcp-proxy/fleet.conf` 中该行可用区尾字母（如 `-a` 改为 `-b`/`-c`）后重跑 `provision`，已建好的节点会自动跳过。
+> - 如果未来买了其他商家的独立 VPS（例如美西双 ISP 住宅 IP），只需将其客户端信息按 `export-node` 格式放入 `deploy/gcp-proxy/runtime/fleet/extra-nodes/<自定义名>.env`（加一行 `REGION_GROUP=US`），再运行 `bash scripts/gcp-fleet.sh build-sub --from-cache` 即可一起合并进同一份订阅！
+
+### 3. 多节点日常巡检与安全删机（自动释放静态 IP）
+```bash
+# 查看全部节点状态，并自动排查是否存在闲置未绑定的外部静态 IP
+bash scripts/gcp-fleet.sh status
+
+# 安全删除某台不再需要的节点（同步删除 VM 并释放对应外部静态 IP，防止闲置扣费）
+bash scripts/gcp-fleet.sh teardown cvpn-us-east --yes
+```
+删机后从 `deploy/gcp-proxy/fleet.conf` 移除对应行并重新执行 `bash scripts/gcp-fleet.sh build-sub` 即可刷新配置。

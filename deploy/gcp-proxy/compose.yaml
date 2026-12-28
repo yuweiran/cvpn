@@ -7,7 +7,7 @@ services:
     ports:
       - "${PROXY_LISTEN_IP:-0.0.0.0}:${PROXY_PORT:-443}:${PROXY_PORT:-443}/tcp"
     volumes:
-      - ./runtime/sing-box/config.json:/etc/sing-box/config.json:ro
+      - ./runtime/sing-box:/etc/sing-box:ro
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -29,7 +29,7 @@ services:
       - "0.0.0.0:${SUB_HTTP_PORT:-80}:80/tcp"
       - "0.0.0.0:${SUB_HTTPS_PORT:-8443}:${SUB_HTTPS_PORT:-8443}/tcp"
     volumes:
-      - ./runtime/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./runtime/caddy:/etc/caddy:ro
       - ./runtime/sub:/srv/sub:ro
       - caddy_data:/data
       - caddy_config:/config
