@@ -9,11 +9,14 @@ runtime_dir="$deploy_dir/runtime"
 secrets_file="$runtime_dir/secrets.env"
 singbox_dir="$runtime_dir/sing-box"
 singbox_config="$singbox_dir/config.json"
+hy2_cert="$singbox_dir/hy2-cert.pem"
+hy2_key="$singbox_dir/hy2-key.pem"
 caddy_dir="$runtime_dir/caddy"
 caddy_file="$caddy_dir/Caddyfile"
 sub_dir="$runtime_dir/sub"
 clash_file="$sub_dir/clash-verge.yaml"
 uri_file="$runtime_dir/vless-uri.txt"
+hy2_uri_file="$runtime_dir/hy2-uri.txt"
 
 action="${1:-status}"
 shift || true
@@ -25,8 +28,8 @@ Usage: bash scripts/gcp-proxy.sh <action> [options]
 Actions:
   init                       Create deploy/gcp-proxy/.env from template if missing
   pull                       Pull Docker images (includes Caddy when SUB_DOMAIN is set)
-  gen-keys [--force]         Generate UUID, REALITY keypair, Short ID, and SUB_TOKEN
-  render                     Generate sing-box config, Clash Verge YAML, VLESS URI, and optional Caddyfile
+  gen-keys [--force]         Generate VLESS+REALITY and Hysteria2 credentials/certs (backfills missing HY2 keys)
+  render                     Generate sing-box config, Clash Verge YAML, share URIs, and optional Caddyfile
   check                      Validate .env, Compose config, and sing-box config (without printing secrets)
   up                         Render configs, validate, and start containers
   down                       Stop and remove containers (preserves runtime keys and certificates)
@@ -34,7 +37,7 @@ Actions:
   logs                       Follow container logs
   export-info [--show-secrets]
                              Show Clash Verge import commands and subscription details
-  export-node                Print client-only node fields (no private key) for multi-node merging
+  export-node                Print client-only node fields (no private keys) for multi-node merging
 EOF
 }
 
@@ -66,8 +69,9 @@ load_kv_file() {
       case "$key" in
         COMPOSE_PROJECT_NAME|SING_BOX_IMAGE|SERVER_HOST|PROXY_LISTEN_IP|PROXY_PORT|\
         REALITY_SNI|REALITY_HANDSHAKE_PORT|NODE_NAME|LOG_LEVEL|\
+        HY2_ENABLED|HY2_PORT|HY2_SNI|HY2_UP_MBPS|HY2_DOWN_MBPS|\
         SUB_DOMAIN|SUB_EMAIL|CADDY_IMAGE|SUB_HTTP_PORT|SUB_HTTPS_PORT|\
-        UUID|REALITY_PRIVATE_KEY|REALITY_PUBLIC_KEY|REALITY_SHORT_ID|SUB_TOKEN)
+        UUID|REALITY_PRIVATE_KEY|REALITY_PUBLIC_KEY|REALITY_SHORT_ID|SUB_TOKEN|HY2_PASSWORD)
           printf -v "$key" '%s' "$val"
           ;;
       esac
@@ -81,10 +85,15 @@ load_env() {
   SERVER_HOST=""
   PROXY_LISTEN_IP="0.0.0.0"
   PROXY_PORT="443"
-  REALITY_SNI="www.microsoft.com"
+  REALITY_SNI="www.apple.com"
   REALITY_HANDSHAKE_PORT="443"
   NODE_NAME="GCP-REALITY"
   LOG_LEVEL="warn"
+  HY2_ENABLED="true"
+  HY2_PORT="443"
+  HY2_SNI=""
+  HY2_UP_MBPS="50"
+  HY2_DOWN_MBPS="200"
   SUB_DOMAIN=""
   SUB_EMAIL=""
   CADDY_IMAGE="caddy:2-alpine"
@@ -93,6 +102,7 @@ load_env() {
 
   [[ -f "$env_file" ]] || die "Missing deploy/gcp-proxy/.env. Run: bash scripts/gcp-proxy.sh init"
   load_kv_file "$env_file"
+  HY2_SNI="${HY2_SNI:-$REALITY_SNI}"
 }
 
 load_secrets() {
@@ -101,6 +111,7 @@ load_secrets() {
   REALITY_PUBLIC_KEY=""
   REALITY_SHORT_ID=""
   SUB_TOKEN=""
+  HY2_PASSWORD=""
 
   [[ -f "$secrets_file" ]] || die "Missing deploy/gcp-proxy/runtime/secrets.env. Run: bash scripts/gcp-proxy.sh gen-keys"
   load_kv_file "$secrets_file"
@@ -113,7 +124,13 @@ require_docker() {
 validate_port() {
   local name="$1"
   local val="$2"
-  [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 1 && val <= 65535 )) || die "$name must be a valid TCP port (1-65535), got: $val"
+  [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 1 && val <= 65535 )) || die "$name must be a valid port (1-65535), got: $val"
+}
+
+validate_positive_int() {
+  local name="$1"
+  local val="$2"
+  [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 1 && val <= 10000 )) || die "$name must be a positive integer (1-10000), got: $val"
 }
 
 validate_env() {
@@ -127,7 +144,7 @@ validate_env() {
   [[ "$PROXY_LISTEN_IP" =~ ^[0-9a-fA-F.:]+$ ]] || die "PROXY_LISTEN_IP is invalid: $PROXY_LISTEN_IP"
   validate_port "PROXY_PORT" "$PROXY_PORT"
   validate_port "REALITY_HANDSHAKE_PORT" "$REALITY_HANDSHAKE_PORT"
-  [[ "$REALITY_SNI" =~ ^[A-Za-z0-9.-]+$ && "$REALITY_SNI" == *.* ]] || die "REALITY_SNI must be a valid domain name (e.g. www.microsoft.com), got: $REALITY_SNI"
+  [[ "$REALITY_SNI" =~ ^[A-Za-z0-9.-]+$ && "$REALITY_SNI" == *.* ]] || die "REALITY_SNI must be a valid domain name (e.g. www.apple.com), got: $REALITY_SNI"
   [[ -n "$NODE_NAME" ]] || die "NODE_NAME must not be empty."
   if [[ "$NODE_NAME" == *\"* || "$NODE_NAME" == *\'* || "$NODE_NAME" == *\\* || "$NODE_NAME" == *$'\n'* ]]; then
     die "NODE_NAME must not contain quotes, backslashes, or newlines."
@@ -136,6 +153,16 @@ validate_env() {
     trace|debug|info|warn|error|fatal|panic) ;;
     *) die "LOG_LEVEL must be one of trace|debug|info|warn|error|fatal|panic, got: $LOG_LEVEL" ;;
   esac
+  case "$HY2_ENABLED" in
+    true|false) ;;
+    *) die "HY2_ENABLED must be true or false, got: $HY2_ENABLED" ;;
+  esac
+  if [[ "$HY2_ENABLED" == "true" ]]; then
+    validate_port "HY2_PORT" "$HY2_PORT"
+    [[ "$HY2_SNI" =~ ^[A-Za-z0-9.-]+$ && "$HY2_SNI" == *.* ]] || die "HY2_SNI must be a valid domain name, got: $HY2_SNI"
+    validate_positive_int "HY2_UP_MBPS" "$HY2_UP_MBPS"
+    validate_positive_int "HY2_DOWN_MBPS" "$HY2_DOWN_MBPS"
+  fi
 
   if [[ -n "$SUB_DOMAIN" ]]; then
     [[ "$SUB_DOMAIN" =~ ^[A-Za-z0-9.-]+$ && "$SUB_DOMAIN" == *.* ]] || die "SUB_DOMAIN must be a valid domain name without scheme/path, got: $SUB_DOMAIN"
@@ -159,6 +186,9 @@ validate_secrets() {
   [[ "$REALITY_PUBLIC_KEY" =~ ^[A-Za-z0-9_-]{32,64}$ ]] || die "Invalid REALITY_PUBLIC_KEY in runtime/secrets.env"
   [[ "$REALITY_SHORT_ID" =~ ^[0-9a-fA-F]{2,16}$ ]] || die "Invalid REALITY_SHORT_ID in runtime/secrets.env"
   [[ "$SUB_TOKEN" =~ ^[0-9a-fA-F]{32,128}$ ]] || die "Invalid SUB_TOKEN in runtime/secrets.env"
+  if [[ "$HY2_ENABLED" == "true" ]]; then
+    [[ "$HY2_PASSWORD" =~ ^[A-Za-z0-9_-]{16,128}$ ]] || die "Missing or invalid HY2_PASSWORD in runtime/secrets.env. Run: bash scripts/gcp-proxy.sh gen-keys"
+  fi
 }
 
 url_encode() {
@@ -193,6 +223,32 @@ ensure_runtime_dirs() {
   )
 }
 
+generate_hy2_cert() {
+  local sni="$1"
+  ensure_runtime_dirs
+  if command -v openssl >/dev/null 2>&1; then
+    (
+      umask 077
+      openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$hy2_key" -out "$hy2_cert" -days 3650 -subj "/CN=${sni}" >/dev/null 2>&1
+    )
+  else
+    require_docker
+    local raw
+    raw="$(docker run --rm "$SING_BOX_IMAGE" generate tls-keypair "$sni" -m 120 | tr -d '\r')"
+    (
+      umask 077
+      printf '%s\n' "$raw" | awk '/-----BEGIN .*PRIVATE KEY-----/,/-----END .*PRIVATE KEY-----/' > "$hy2_key"
+      printf '%s\n' "$raw" | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' > "$hy2_cert"
+    )
+  fi
+  [[ -s "$hy2_cert" && -s "$hy2_key" ]] || die "Failed to generate Hysteria2 self-signed TLS certificate."
+  chmod 700 "$runtime_dir"
+  chmod 755 "$singbox_dir"
+  chmod 644 "$hy2_cert" "$hy2_key"
+  printf '%s\n' "Generated Hysteria2 self-signed certificate for CN=${sni}."
+}
+
 do_init() {
   ensure_runtime_dirs
   if [[ -e "$env_file" ]]; then
@@ -215,24 +271,45 @@ do_gen_keys() {
   fi
 
   load_env
+  validate_env "false"
   require_docker
   ensure_runtime_dirs
 
   if [[ -f "$secrets_file" && "$force" != "true" ]]; then
-    printf '%s\n' 'deploy/gcp-proxy/runtime/secrets.env already exists; left unchanged.'
-    printf '%s\n' 'Pass --force to rotate credentials (existing clients will need updated configs).'
+    load_secrets
+    local updated="false"
+    if [[ "$HY2_ENABLED" == "true" && -z "$HY2_PASSWORD" ]]; then
+      local hy2_pass
+      hy2_pass="$(docker run --rm "$SING_BOX_IMAGE" generate rand --hex 24 | tr -d '\r\n')"
+      [[ -n "$hy2_pass" ]] || die "Failed to generate HY2_PASSWORD from $SING_BOX_IMAGE."
+      (
+        umask 077
+        printf 'HY2_PASSWORD=%s\n' "$hy2_pass" >> "$secrets_file"
+      )
+      printf '%s\n' 'Backfilled HY2_PASSWORD in deploy/gcp-proxy/runtime/secrets.env (existing VLESS keys preserved).'
+      updated="true"
+    fi
+    if [[ "$HY2_ENABLED" == "true" && ( ! -s "$hy2_cert" || ! -s "$hy2_key" ) ]]; then
+      generate_hy2_cert "$HY2_SNI"
+      updated="true"
+    fi
+    if [[ "$updated" == "false" ]]; then
+      printf '%s\n' 'deploy/gcp-proxy/runtime/secrets.env already exists; left unchanged.'
+      printf '%s\n' 'Pass --force to rotate credentials (existing clients will need updated configs).'
+    fi
     return 0
   fi
 
-  local uuid keypair priv_key pub_key short_id sub_token
+  local uuid keypair priv_key pub_key short_id sub_token hy2_pass
   uuid="$(docker run --rm "$SING_BOX_IMAGE" generate uuid | tr -d '\r\n')"
   keypair="$(docker run --rm "$SING_BOX_IMAGE" generate reality-keypair | tr -d '\r')"
   priv_key="$(printf '%s\n' "$keypair" | awk -F': *' '$1 == "PrivateKey" { print $2; exit }')"
   pub_key="$(printf '%s\n' "$keypair" | awk -F': *' '$1 == "PublicKey" { print $2; exit }')"
   short_id="$(docker run --rm "$SING_BOX_IMAGE" generate rand --hex 8 | tr -d '\r\n')"
   sub_token="$(docker run --rm "$SING_BOX_IMAGE" generate rand --hex 32 | tr -d '\r\n')"
+  hy2_pass="$(docker run --rm "$SING_BOX_IMAGE" generate rand --hex 24 | tr -d '\r\n')"
 
-  [[ -n "$uuid" && -n "$priv_key" && -n "$pub_key" && -n "$short_id" && -n "$sub_token" ]] || \
+  [[ -n "$uuid" && -n "$priv_key" && -n "$pub_key" && -n "$short_id" && -n "$sub_token" && -n "$hy2_pass" ]] || \
     die "Failed to generate credentials from $SING_BOX_IMAGE."
 
   (
@@ -244,9 +321,14 @@ REALITY_PRIVATE_KEY=$priv_key
 REALITY_PUBLIC_KEY=$pub_key
 REALITY_SHORT_ID=$short_id
 SUB_TOKEN=$sub_token
+HY2_PASSWORD=$hy2_pass
 EOF
   )
   printf '%s\n' 'Generated credentials in deploy/gcp-proxy/runtime/secrets.env (mode 600).'
+
+  if [[ "$HY2_ENABLED" == "true" ]]; then
+    generate_hy2_cert "$HY2_SNI"
+  fi
 }
 
 do_render() {
@@ -256,13 +338,76 @@ do_render() {
   validate_secrets
   ensure_runtime_dirs
 
-  local uri_host encoded_name vless_uri
+  if [[ "$HY2_ENABLED" == "true" && ( ! -s "$hy2_cert" || ! -s "$hy2_key" ) ]]; then
+    generate_hy2_cert "$HY2_SNI"
+  fi
+
+  local uri_host encoded_name vless_uri hy2_uri=""
+  local reality_node_name="$NODE_NAME"
+  local hy2_node_name="${NODE_NAME}-Hy2"
+  local hy2_inbound_json=""
+  local hy2_proxy_yaml=""
+  local hy2_group_entry=""
+
   if [[ "$SERVER_HOST" == *:* ]]; then
     uri_host="[$SERVER_HOST]"
   else
     uri_host="$SERVER_HOST"
   fi
-  encoded_name="$(url_encode "$NODE_NAME")"
+
+  if [[ "$HY2_ENABLED" == "true" ]]; then
+    reality_node_name="${NODE_NAME}-REALITY"
+    encoded_name="$(url_encode "$reality_node_name")"
+    local encoded_hy2_name
+    encoded_hy2_name="$(url_encode "$hy2_node_name")"
+    hy2_uri="hysteria2://${HY2_PASSWORD}@${uri_host}:${HY2_PORT}/?insecure=1&sni=${HY2_SNI}#${encoded_hy2_name}"
+
+    hy2_inbound_json=$(cat <<EOF
+,
+    {
+      "type": "hysteria2",
+      "tag": "hysteria2-in",
+      "listen": "0.0.0.0",
+      "listen_port": ${HY2_PORT},
+      "up_mbps": 200,
+      "down_mbps": 200,
+      "users": [
+        {
+          "name": "owner",
+          "password": "${HY2_PASSWORD}"
+        }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": "${HY2_SNI}",
+        "alpn": [
+          "h3"
+        ],
+        "certificate_path": "/etc/sing-box/hy2-cert.pem",
+        "key_path": "/etc/sing-box/hy2-key.pem"
+      }
+    }
+EOF
+)
+    hy2_proxy_yaml=$(cat <<EOF
+  - name: "${hy2_node_name}"
+    type: hysteria2
+    server: "${SERVER_HOST}"
+    port: ${HY2_PORT}
+    password: "${HY2_PASSWORD}"
+    sni: "${HY2_SNI}"
+    alpn:
+      - h3
+    skip-cert-verify: true
+    up: "${HY2_UP_MBPS} Mbps"
+    down: "${HY2_DOWN_MBPS} Mbps"
+EOF
+)
+    hy2_group_entry="      - \"${hy2_node_name}\""
+  else
+    encoded_name="$(url_encode "$reality_node_name")"
+  fi
+
   vless_uri="vless://${UUID}@${uri_host}:${PROXY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${REALITY_SHORT_ID}&type=tcp#${encoded_name}"
 
   (
@@ -301,7 +446,7 @@ do_render() {
           ]
         }
       }
-    }
+    }${hy2_inbound_json}
   ],
   "outbounds": [
     {
@@ -320,7 +465,8 @@ do_render() {
 }
 EOF
 
-    cat > "$clash_file" <<EOF
+    {
+      cat <<EOF
 # Generated by cvpn scripts/gcp-proxy.sh
 # Compatible with Clash Verge Rev (Mihomo / Clash Meta kernel)
 mixed-port: 7890
@@ -386,7 +532,7 @@ dns:
     - https://8.8.8.8/dns-query
 
 proxies:
-  - name: "${NODE_NAME}"
+  - name: "${reality_node_name}"
     type: vless
     server: "${SERVER_HOST}"
     port: ${PROXY_PORT}
@@ -400,12 +546,22 @@ proxies:
     reality-opts:
       public-key: "${REALITY_PUBLIC_KEY}"
       short-id: "${REALITY_SHORT_ID}"
+EOF
+      if [[ -n "$hy2_proxy_yaml" ]]; then
+        printf '%s\n' "$hy2_proxy_yaml"
+      fi
+      cat <<EOF
 
 proxy-groups:
   - name: "节点选择"
     type: select
     proxies:
-      - "${NODE_NAME}"
+      - "${reality_node_name}"
+EOF
+      if [[ -n "$hy2_group_entry" ]]; then
+        printf '%s\n' "$hy2_group_entry"
+      fi
+      cat <<EOF
       - DIRECT
   - name: "漏网之鱼"
     type: select
@@ -431,8 +587,14 @@ rules:
   - GEOIP,CN,DIRECT
   - MATCH,漏网之鱼
 EOF
+    } > "$clash_file"
 
     printf '%s\n' "$vless_uri" > "$uri_file"
+    if [[ -n "$hy2_uri" ]]; then
+      printf '%s\n' "$hy2_uri" > "$hy2_uri_file"
+    else
+      rm -f -- "$hy2_uri_file"
+    fi
 
     if [[ -n "$SUB_DOMAIN" ]]; then
       {
@@ -466,11 +628,17 @@ EOF
   )
 
   # Keep runtime/ private to the host user (700) while allowing bind-mounted container processes
-  # (which run with dropped capabilities) to read only the explicitly mounted config/sub files.
+  # (which run with dropped capabilities) to read only the explicitly mounted config/cert/sub files.
   chmod 700 "$runtime_dir"
   chmod 755 "$singbox_dir" "$caddy_dir" "$sub_dir"
   chmod 600 "$secrets_file" "$uri_file"
   chmod 644 "$singbox_config" "$clash_file"
+  if [[ -f "$hy2_cert" ]]; then
+    chmod 644 "$hy2_cert" "$hy2_key"
+  fi
+  if [[ -f "$hy2_uri_file" ]]; then
+    chmod 600 "$hy2_uri_file"
+  fi
   if [[ -f "$caddy_file" ]]; then
     chmod 644 "$caddy_file"
   fi
@@ -478,6 +646,9 @@ EOF
   printf '%s\n' "Rendered: $singbox_config"
   printf '%s\n' "Rendered: $clash_file"
   printf '%s\n' "Rendered: $uri_file"
+  if [[ -f "$hy2_uri_file" ]]; then
+    printf '%s\n' "Rendered: $hy2_uri_file (Hysteria2 UDP ${HY2_PORT} enabled)"
+  fi
   if [[ -f "$caddy_file" ]]; then
     printf '%s\n' "Rendered: $caddy_file (HTTPS subscription enabled on https://${SUB_DOMAIN}:${SUB_HTTPS_PORT})"
   fi
@@ -531,7 +702,10 @@ do_export_info() {
   printf '=== Clash Verge 导入信息 ===\n'
   printf 'Clash 配置文件路径: %s\n' "$clash_file"
   printf 'VLESS 链接文件路径: %s\n' "$uri_file"
-  printf '节点地址: %s:%s (SNI: %s)\n' "$SERVER_HOST" "$PROXY_PORT" "$REALITY_SNI"
+  printf 'REALITY 节点地址: %s:%s/tcp (SNI: %s)\n' "$SERVER_HOST" "$PROXY_PORT" "$REALITY_SNI"
+  if [[ "$HY2_ENABLED" == "true" ]]; then
+    printf 'Hysteria2 节点地址: %s:%s/udp (SNI: %s, %s/%s Mbps)\n' "$SERVER_HOST" "$HY2_PORT" "$HY2_SNI" "$HY2_UP_MBPS" "$HY2_DOWN_MBPS"
+  fi
   printf '\n[方式 1 - 免域名直接导入 Clash Verge]\n'
   printf '在本地 Windows PowerShell 运行以下命令拉取配置后，直接拖入 Clash Verge：\n'
   printf '  .\\scripts\\gcp-proxy.ps1 fetch -SshTarget <USER>@%s\n' "$SERVER_HOST"
@@ -544,7 +718,7 @@ do_export_info() {
       printf '  https://%s:%s/%s/clash.yaml\n' "$SUB_DOMAIN" "$SUB_HTTPS_PORT" "$SUB_TOKEN"
     else
       printf '  https://%s:%s/<HIDDEN_TOKEN>/clash.yaml\n' "$SUB_DOMAIN" "$SUB_HTTPS_PORT"
-      printf '  运行以下命令显示完整订阅链接与 VLESS 链接：\n'
+      printf '  运行以下命令显示完整订阅链接与节点链接：\n'
       printf '  bash scripts/gcp-proxy.sh export-info --show-secrets\n'
     fi
   else
@@ -559,12 +733,16 @@ do_export_info() {
     printf '  %s\n' "$SUB_TOKEN"
     printf '\n[手机/通用客户端 VLESS 链接]\n'
     cat "$uri_file"
+    if [[ -f "$hy2_uri_file" ]]; then
+      printf '\n[手机/通用客户端 Hysteria2 链接]\n'
+      cat "$hy2_uri_file"
+    fi
     if command -v qrencode >/dev/null 2>&1; then
       printf '\n[VLESS 二维码]\n'
       qrencode -t ANSIUTF8 < "$uri_file"
     fi
   else
-    printf '\n提示：默认隐藏敏感凭据。需查看完整 VLESS 链接 / SUB_TOKEN 请运行：\n'
+    printf '\n提示：默认隐藏敏感凭据。需查看完整分享链接 / SUB_TOKEN 请运行：\n'
     printf '  bash scripts/gcp-proxy.sh export-info --show-secrets\n'
   fi
 }
@@ -582,6 +760,14 @@ do_export_node() {
   printf 'REALITY_SNI=%s\n' "$REALITY_SNI"
   printf 'REALITY_PUBLIC_KEY=%s\n' "$REALITY_PUBLIC_KEY"
   printf 'REALITY_SHORT_ID=%s\n' "$REALITY_SHORT_ID"
+  printf 'HY2_ENABLED=%s\n' "$HY2_ENABLED"
+  printf 'HY2_PORT=%s\n' "$HY2_PORT"
+  printf 'HY2_SNI=%s\n' "$HY2_SNI"
+  printf 'HY2_UP_MBPS=%s\n' "$HY2_UP_MBPS"
+  printf 'HY2_DOWN_MBPS=%s\n' "$HY2_DOWN_MBPS"
+  if [[ "$HY2_ENABLED" == "true" ]]; then
+    printf 'HY2_PASSWORD=%s\n' "$HY2_PASSWORD"
+  fi
 }
 
 case "$action" in

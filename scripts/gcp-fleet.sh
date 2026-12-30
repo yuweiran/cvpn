@@ -11,9 +11,11 @@ nodes_dir="$fleet_runtime/nodes"
 extra_nodes_dir="$fleet_runtime/extra-nodes"
 merged_clash_file="$fleet_runtime/clash-verge.yaml"
 merged_uris_file="$fleet_runtime/vless-uris.txt"
+merged_all_uris_file="$fleet_runtime/share-uris.txt"
 
 REPO_URL="${CVPN_REPO_URL:-https://github.com/yuweiran/cvpn.git}"
-FIREWALL_RULE_NAME="${CVPN_FIREWALL_RULE:-allow-cvpn-reality-443}"
+TCP_FIREWALL_RULE_NAME="${CVPN_FIREWALL_RULE:-allow-cvpn-reality-443}"
+UDP_FIREWALL_RULE_NAME="${CVPN_HY2_FIREWALL_RULE:-allow-cvpn-hy2-443}"
 NETWORK_TAG="${CVPN_NETWORK_TAG:-cvpn-proxy}"
 
 action="${1:-status}"
@@ -26,13 +28,14 @@ Usage: bash scripts/gcp-fleet.sh <action> [options]
 Run from Google Cloud Shell (or any host with gcloud CLI authenticated).
 
 Actions:
-  init                       Create deploy/gcp-proxy/fleet.conf from fleet.example.conf
-  provision [vm-name]        Ensure firewall rule exists and create missing VMs + static IPs
-  deploy [vm-name]           Install Docker, enable BBR + ip_forward + Swap, deploy sing-box, verify 443
+  init [--force]             Create deploy/gcp-proxy/fleet.conf from fleet.example.conf (--force overwrites)
+  provision [vm-name]        Ensure TCP/UDP 443 firewall rules exist and create missing VMs + static IPs
+  deploy [vm-name]           Install Docker, enable BBR + ip_forward + QUIC buffers + Swap, deploy dual protocols
   build-sub [--from-cache] [--copy-home]
-                             Fetch all nodes and merge into one multi-node clash-verge.yaml
+                             Fetch all nodes and merge into one multi-node dual-protocol clash-verge.yaml
   status                     Show status of all fleet VMs and check for idle external IPs
-  teardown <vm-name> --yes   Delete a VM and automatically release its static external IP
+  teardown <vm-name> [--zone <zone>] --yes
+                             Delete a VM and automatically release its static external IP
 EOF
 }
 
@@ -163,6 +166,12 @@ load_node_env_file() {
   REALITY_SNI=""
   REALITY_PUBLIC_KEY=""
   REALITY_SHORT_ID=""
+  HY2_ENABLED="false"
+  HY2_PORT="443"
+  HY2_SNI=""
+  HY2_PASSWORD=""
+  HY2_UP_MBPS="50"
+  HY2_DOWN_MBPS="200"
   REGION_GROUP="OTHER"
 
   local line key val
@@ -173,12 +182,14 @@ load_node_env_file() {
       key="${BASH_REMATCH[1]}"
       val="$(strip_quotes "${BASH_REMATCH[2]}")"
       case "$key" in
-        NODE_NAME|SERVER_HOST|PROXY_PORT|UUID|REALITY_SNI|REALITY_PUBLIC_KEY|REALITY_SHORT_ID|REGION_GROUP)
+        NODE_NAME|SERVER_HOST|PROXY_PORT|UUID|REALITY_SNI|REALITY_PUBLIC_KEY|REALITY_SHORT_ID|\
+        HY2_ENABLED|HY2_PORT|HY2_SNI|HY2_PASSWORD|HY2_UP_MBPS|HY2_DOWN_MBPS|REGION_GROUP)
           printf -v "$key" '%s' "$val"
           ;;
       esac
     fi
   done < "$file"
+  HY2_SNI="${HY2_SNI:-$REALITY_SNI}"
 }
 
 validate_node_fields() {
@@ -190,30 +201,58 @@ validate_node_fields() {
   [[ "$REALITY_SNI" =~ ^[A-Za-z0-9.-]+$ && "$REALITY_SNI" == *.* ]] || die "$source_label: invalid REALITY_SNI ($REALITY_SNI)"
   [[ "$REALITY_PUBLIC_KEY" =~ ^[A-Za-z0-9_-]{32,64}$ ]] || die "$source_label: invalid REALITY_PUBLIC_KEY"
   [[ "$REALITY_SHORT_ID" =~ ^[0-9a-fA-F]{2,16}$ ]] || die "$source_label: invalid REALITY_SHORT_ID"
+  if [[ "$HY2_ENABLED" == "true" ]]; then
+    [[ "$HY2_PORT" =~ ^[0-9]+$ ]] && (( HY2_PORT >= 1 && HY2_PORT <= 65535 )) || die "$source_label: invalid HY2_PORT ($HY2_PORT)"
+    [[ "$HY2_SNI" =~ ^[A-Za-z0-9.-]+$ && "$HY2_SNI" == *.* ]] || die "$source_label: invalid HY2_SNI ($HY2_SNI)"
+    [[ "$HY2_PASSWORD" =~ ^[A-Za-z0-9_-]{16,128}$ ]] || die "$source_label: invalid HY2_PASSWORD"
+    [[ "$HY2_UP_MBPS" =~ ^[0-9]+$ ]] && (( HY2_UP_MBPS >= 1 && HY2_UP_MBPS <= 10000 )) || die "$source_label: invalid HY2_UP_MBPS"
+    [[ "$HY2_DOWN_MBPS" =~ ^[0-9]+$ ]] && (( HY2_DOWN_MBPS >= 1 && HY2_DOWN_MBPS <= 10000 )) || die "$source_label: invalid HY2_DOWN_MBPS"
+  fi
 }
 
 do_init() {
+  local force="false"
+  if [[ "${1:-}" == "--force" ]]; then
+    force="true"
+  elif [[ -n "${1:-}" ]]; then
+    die "Unknown option for init: $1"
+  fi
+
   ensure_fleet_dirs
-  if [[ -e "$fleet_conf" ]]; then
-    printf '%s\n' 'deploy/gcp-proxy/fleet.conf already exists; left unchanged.'
+  if [[ -e "$fleet_conf" && "$force" != "true" ]]; then
+    printf '%s\n' 'deploy/gcp-proxy/fleet.conf already exists; left unchanged (pass --force to overwrite with default 4 US nodes).'
   else
     cp -- "$fleet_example" "$fleet_conf"
-    printf '%s\n' 'Created deploy/gcp-proxy/fleet.conf (default: JP-东京 + 3 US nodes).'
+    printf '%s\n' 'Wrote deploy/gcp-proxy/fleet.conf (4 US nodes: LA, Oregon, Las Vegas, US-East).'
     printf '%s\n' 'Next: bash scripts/gcp-fleet.sh provision'
   fi
 }
 
 ensure_firewall() {
-  if gcloud compute firewall-rules describe "$FIREWALL_RULE_NAME" >/dev/null 2>&1; then
-    printf '[OK] Firewall rule %s already exists.\n' "$FIREWALL_RULE_NAME"
+  if gcloud compute firewall-rules describe "$TCP_FIREWALL_RULE_NAME" >/dev/null 2>&1; then
+    printf '[OK] Firewall rule %s (tcp:443) already exists.\n' "$TCP_FIREWALL_RULE_NAME"
   else
-    printf '[INFO] Creating firewall rule %s (tcp:443 -> tag %s)...\n' "$FIREWALL_RULE_NAME" "$NETWORK_TAG"
-    gcloud compute firewall-rules create "$FIREWALL_RULE_NAME" \
+    printf '[INFO] Creating firewall rule %s (tcp:443 -> tag %s)...\n' "$TCP_FIREWALL_RULE_NAME" "$NETWORK_TAG"
+    gcloud compute firewall-rules create "$TCP_FIREWALL_RULE_NAME" \
       --direction=INGRESS \
       --priority=1000 \
       --network=default \
       --action=ALLOW \
       --rules=tcp:443 \
+      --source-ranges=0.0.0.0/0 \
+      --target-tags="$NETWORK_TAG"
+  fi
+
+  if gcloud compute firewall-rules describe "$UDP_FIREWALL_RULE_NAME" >/dev/null 2>&1; then
+    printf '[OK] Firewall rule %s (udp:443) already exists.\n' "$UDP_FIREWALL_RULE_NAME"
+  else
+    printf '[INFO] Creating firewall rule %s (udp:443 -> tag %s)...\n' "$UDP_FIREWALL_RULE_NAME" "$NETWORK_TAG"
+    gcloud compute firewall-rules create "$UDP_FIREWALL_RULE_NAME" \
+      --direction=INGRESS \
+      --priority=1000 \
+      --network=default \
+      --action=ALLOW \
+      --rules=udp:443 \
       --source-ranges=0.0.0.0/0 \
       --target-tags="$NETWORK_TAG"
   fi
@@ -226,7 +265,7 @@ do_provision() {
   ensure_firewall
 
   local matched=0
-  local i vm zone region node_name sni machine tier status tags addr_name ext_ip created_addr
+  local i vm zone region node_name machine tier status tags addr_name ext_ip created_addr
 
   for (( i = 0; i < ${#FLEET_VMS[@]}; i++ )); do
     vm="${FLEET_VMS[$i]}"
@@ -321,6 +360,7 @@ do_deploy() {
   local target_vm="${1:-}"
   require_gcloud
   load_fleet
+  ensure_firewall
 
   local matched=0
   local i vm zone node_name sni ext_ip node_name_b64 probe_status
@@ -350,9 +390,9 @@ set -euo pipefail
 
 NODE_NAME="$(printf '%s' "$NODE_NAME_B64" | base64 -d)"
 
-if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
   sudo apt-get update -qq
-  sudo apt-get install -y -qq ca-certificates curl git
+  sudo apt-get install -y -qq ca-certificates curl git openssl
 fi
 
 if ! command -v docker >/dev/null 2>&1; then
@@ -365,6 +405,8 @@ sudo tee /etc/sysctl.d/99-cvpn-bbr.conf >/dev/null <<'SYSCTL_EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.ip_forward = 1
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
 SYSCTL_EOF
 sudo sysctl --system >/dev/null
 
@@ -407,6 +449,8 @@ set_env_kv() {
 set_env_kv "deploy/gcp-proxy/.env" "SERVER_HOST" "$SERVER_HOST"
 set_env_kv "deploy/gcp-proxy/.env" "NODE_NAME" "$NODE_NAME"
 set_env_kv "deploy/gcp-proxy/.env" "REALITY_SNI" "$REALITY_SNI"
+set_env_kv "deploy/gcp-proxy/.env" "HY2_ENABLED" "true"
+set_env_kv "deploy/gcp-proxy/.env" "HY2_SNI" "$REALITY_SNI"
 
 dcmd=()
 if ! docker info >/dev/null 2>&1; then
@@ -422,13 +466,15 @@ if (( ${#dcmd[@]} > 0 )); then
 fi
 
 "${dcmd[@]}" bash scripts/gcp-proxy.sh status
+echo "[REMOTE] Listening 443 sockets (TCP + UDP):"
+sudo ss -tulnp | grep ':443 ' || true
 REMOTE_EOF
 
     probe_status="$(curl -sI -k --max-time 8 --resolve "${sni}:443:${ext_ip}" "https://${sni}" | head -n 1 | tr -d '\r' || true)"
     if [[ -n "$probe_status" ]]; then
-      printf '[OK] External 443 REALITY probe (%s -> %s): %s\n' "$ext_ip" "$sni" "$probe_status"
+      printf '[OK] External TCP 443 REALITY probe (%s -> %s): %s\n' "$ext_ip" "$sni" "$probe_status"
     else
-      printf '[WARN] External 443 probe to %s timed out; check VM firewall/container logs.\n' "$ext_ip" >&2
+      printf '[WARN] External TCP 443 probe to %s timed out; check VM firewall/container logs.\n' "$ext_ip" >&2
     fi
   done
 
@@ -441,7 +487,7 @@ render_merged_sub() {
   ensure_fleet_dirs
 
   local all_files=()
-  local i vm group file
+  local i vm file
 
   for (( i = 0; i < ${#FLEET_VMS[@]}; i++ )); do
     vm="${FLEET_VMS[$i]}"
@@ -459,28 +505,46 @@ render_merged_sub() {
   (( ${#all_files[@]} > 0 )) || die "No node files available to merge."
 
   local all_names=()
+  local reality_names=()
+  local hy2_names=()
   local us_names=()
   local proxies_block=""
-  local uris_block=""
+  local vless_uris_block=""
+  local all_uris_block=""
   local seen_names="|"
-  local uri_host encoded_name
+  local uri_host reality_display hy2_display encoded_name encoded_hy2_name vless_line hy2_line
 
   for file in "${all_files[@]}"; do
     load_node_env_file "$file"
     validate_node_fields "$file"
 
-    if [[ "$seen_names" == *"|${NODE_NAME}|"* ]]; then
-      die "Duplicate NODE_NAME across merged nodes: $NODE_NAME"
+    if [[ "$SERVER_HOST" == *:* ]]; then
+      uri_host="[$SERVER_HOST]"
+    else
+      uri_host="$SERVER_HOST"
     fi
-    seen_names+="${NODE_NAME}|"
 
-    all_names+=("$NODE_NAME")
+    if [[ "$HY2_ENABLED" == "true" ]]; then
+      reality_display="${NODE_NAME}-REALITY"
+      hy2_display="${NODE_NAME}-Hy2"
+    else
+      reality_display="$NODE_NAME"
+      hy2_display=""
+    fi
+
+    if [[ "$seen_names" == *"|${reality_display}|"* ]]; then
+      die "Duplicate proxy name across merged nodes: $reality_display"
+    fi
+    seen_names+="${reality_display}|"
+
+    all_names+=("$reality_display")
+    reality_names+=("$reality_display")
     if [[ "$REGION_GROUP" == "US" ]]; then
-      us_names+=("$NODE_NAME")
+      us_names+=("$reality_display")
     fi
 
     proxies_block+=$(cat <<EOF
-  - name: "${NODE_NAME}"
+  - name: "${reality_display}"
     type: vless
     server: "${SERVER_HOST}"
     port: ${PROXY_PORT}
@@ -498,25 +562,59 @@ EOF
 )
     proxies_block+=$'\n'
 
-    if [[ "$SERVER_HOST" == *:* ]]; then
-      uri_host="[$SERVER_HOST]"
-    else
-      uri_host="$SERVER_HOST"
+    encoded_name="$(url_encode "$reality_display")"
+    vless_line="vless://${UUID}@${uri_host}:${PROXY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${REALITY_SHORT_ID}&type=tcp#${encoded_name}"
+    vless_uris_block+="${vless_line}"$'\n'
+    all_uris_block+="${vless_line}"$'\n'
+
+    if [[ "$HY2_ENABLED" == "true" ]]; then
+      if [[ "$seen_names" == *"|${hy2_display}|"* ]]; then
+        die "Duplicate proxy name across merged nodes: $hy2_display"
+      fi
+      seen_names+="${hy2_display}|"
+
+      all_names+=("$hy2_display")
+      hy2_names+=("$hy2_display")
+      if [[ "$REGION_GROUP" == "US" ]]; then
+        us_names+=("$hy2_display")
+      fi
+
+      proxies_block+=$(cat <<EOF
+  - name: "${hy2_display}"
+    type: hysteria2
+    server: "${SERVER_HOST}"
+    port: ${HY2_PORT}
+    password: "${HY2_PASSWORD}"
+    sni: "${HY2_SNI}"
+    alpn:
+      - h3
+    skip-cert-verify: true
+    up: "${HY2_UP_MBPS} Mbps"
+    down: "${HY2_DOWN_MBPS} Mbps"
+EOF
+)
+      proxies_block+=$'\n'
+
+      encoded_hy2_name="$(url_encode "$hy2_display")"
+      hy2_line="hysteria2://${HY2_PASSWORD}@${uri_host}:${HY2_PORT}/?insecure=1&sni=${HY2_SNI}#${encoded_hy2_name}"
+      all_uris_block+="${hy2_line}"$'\n'
     fi
-    encoded_name="$(url_encode "$NODE_NAME")"
-    uris_block+="vless://${UUID}@${uri_host}:${PROXY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${REALITY_SHORT_ID}&type=tcp#${encoded_name}"$'\n'
   done
 
   local has_us="false"
-  if (( ${#us_names[@]} > 0 )); then
-    has_us="true"
+  local has_hy2="false"
+  local all_us="false"
+  (( ${#us_names[@]} > 0 )) && has_us="true"
+  (( ${#hy2_names[@]} > 0 )) && has_hy2="true"
+  if [[ "$has_us" == "true" ]] && (( ${#us_names[@]} == ${#all_names[@]} )); then
+    all_us="true"
   fi
 
   (
     umask 077
     {
       cat <<'EOF'
-# Generated by cvpn scripts/gcp-fleet.sh (Multi-Node Clash Verge Profile)
+# Generated by cvpn scripts/gcp-fleet.sh (Multi-Node Dual-Protocol Clash Verge Profile)
 # Compatible with Clash Verge Rev (Mihomo / Clash Meta kernel)
 mixed-port: 7890
 allow-lan: false
@@ -590,9 +688,12 @@ EOF
       printf '    type: select\n'
       printf '    proxies:\n'
       printf '      - "自动选择"\n'
+      if [[ "$has_hy2" == "true" ]]; then
+        printf '      - "Hy2 晚高峰加速"\n'
+      fi
+      printf '      - "REALITY 稳定"\n'
       if [[ "$has_us" == "true" ]]; then
         printf '      - "美国节点"\n'
-        printf '      - "美国自动"\n'
       fi
       for name in "${all_names[@]}"; do
         printf '      - "%s"\n' "$name"
@@ -610,12 +711,40 @@ EOF
         printf '      - "%s"\n' "$name"
       done
 
-      # 3 & 4. US groups (when US nodes exist)
+      # 3. Hysteria2 UDP acceleration group (when enabled)
+      if [[ "$has_hy2" == "true" ]]; then
+        printf '  - name: "Hy2 晚高峰加速"\n'
+        printf '    type: url-test\n'
+        printf '    url: "https://www.gstatic.com/generate_204"\n'
+        printf '    interval: 300\n'
+        printf '    tolerance: 50\n'
+        printf '    proxies:\n'
+        for name in "${hy2_names[@]}"; do
+          printf '      - "%s"\n' "$name"
+        done
+      fi
+
+      # 4. VLESS + REALITY TCP stability group
+      printf '  - name: "REALITY 稳定"\n'
+      printf '    type: url-test\n'
+      printf '    url: "https://www.gstatic.com/generate_204"\n'
+      printf '    interval: 300\n'
+      printf '    tolerance: 50\n'
+      printf '    proxies:\n'
+      for name in "${reality_names[@]}"; do
+        printf '      - "%s"\n' "$name"
+      done
+
+      # 5 & 6. US groups (when US nodes exist)
       if [[ "$has_us" == "true" ]]; then
         printf '  - name: "美国节点"\n'
         printf '    type: select\n'
         printf '    proxies:\n'
         printf '      - "美国自动"\n'
+        if [[ "$has_hy2" == "true" ]]; then
+          printf '      - "Hy2 晚高峰加速"\n'
+        fi
+        printf '      - "REALITY 稳定"\n'
         for name in "${us_names[@]}"; do
           printf '      - "%s"\n' "$name"
         done
@@ -631,13 +760,28 @@ EOF
         done
       fi
 
-      # 5. AI dedicated group (defaults to US group when available)
+      # 7. AI dedicated group
       printf '  - name: "AI 专用"\n'
       printf '    type: select\n'
       printf '    proxies:\n'
-      if [[ "$has_us" == "true" ]]; then
+      if [[ "$all_us" == "true" ]]; then
+        printf '      - "REALITY 稳定"\n'
+        if [[ "$has_hy2" == "true" ]]; then
+          printf '      - "Hy2 晚高峰加速"\n'
+        fi
+        printf '      - "美国节点"\n'
+      elif [[ "$has_us" == "true" ]]; then
         printf '      - "美国节点"\n'
         printf '      - "美国自动"\n'
+        printf '      - "REALITY 稳定"\n'
+        if [[ "$has_hy2" == "true" ]]; then
+          printf '      - "Hy2 晚高峰加速"\n'
+        fi
+      else
+        printf '      - "REALITY 稳定"\n'
+        if [[ "$has_hy2" == "true" ]]; then
+          printf '      - "Hy2 晚高峰加速"\n'
+        fi
       fi
       for name in "${all_names[@]}"; do
         printf '      - "%s"\n' "$name"
@@ -645,7 +789,7 @@ EOF
       printf '      - "节点选择"\n'
       printf '      - DIRECT\n'
 
-      # 6. Fallback group
+      # 8. Fallback group
       printf '  - name: "漏网之鱼"\n'
       printf '    type: select\n'
       printf '    proxies:\n'
@@ -676,14 +820,16 @@ rules:
 EOF
     } > "$merged_clash_file"
 
-    printf '%s' "$uris_block" > "$merged_uris_file"
+    printf '%s' "$vless_uris_block" > "$merged_uris_file"
+    printf '%s' "$all_uris_block" > "$merged_all_uris_file"
   )
 
   chmod 700 "$runtime_dir" "$fleet_runtime" "$nodes_dir" "$extra_nodes_dir"
-  chmod 600 "$merged_clash_file" "$merged_uris_file"
+  chmod 600 "$merged_clash_file" "$merged_uris_file" "$merged_all_uris_file"
 
-  printf '[OK] Merged %d nodes into: %s\n' "${#all_names[@]}" "$merged_clash_file"
-  printf '[OK] Exported VLESS URIs to: %s\n' "$merged_uris_file"
+  printf '[OK] Merged %d proxies (%d REALITY + %d Hysteria2) into: %s\n' \
+    "${#all_names[@]}" "${#reality_names[@]}" "${#hy2_names[@]}" "$merged_clash_file"
+  printf '[OK] Exported share URIs to: %s\n' "$merged_all_uris_file"
 
   if [[ "$copy_home" == "true" || "${CLOUD_SHELL:-}" == "true" ]]; then
     (
@@ -756,6 +902,11 @@ do_status() {
     fi
   done
 
+  printf '\n=== Firewall Rules Check (TCP + UDP 443) ===\n'
+  gcloud compute firewall-rules list \
+    --filter="name=(${TCP_FIREWALL_RULE_NAME},${UDP_FIREWALL_RULE_NAME})" \
+    --format='table(name,allowed,targetTags)' 2>/dev/null || true
+
   printf '\n=== External Static IP Billing Check ===\n'
   local reserved
   reserved="$(gcloud compute addresses list --filter='addressType=EXTERNAL AND status=RESERVED' --format='table(name,region,address,status)' 2>/dev/null || true)"
@@ -767,23 +918,55 @@ do_status() {
 }
 
 do_teardown() {
-  local target_vm="${1:-}"
-  local confirm="${2:-}"
-  [[ -n "$target_vm" ]] || die "Usage: bash scripts/gcp-fleet.sh teardown <vm-name> --yes"
-  [[ "$confirm" == "--yes" ]] || die "Pass --yes to confirm deleting VM '$target_vm' and releasing its static external IP."
+  local target_vm=""
+  local explicit_zone=""
+  local confirm="false"
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --yes)
+        confirm="true"
+        ;;
+      --zone)
+        shift
+        [[ -n "${1:-}" ]] || die "Missing value after --zone"
+        explicit_zone="$1"
+        ;;
+      --zone=*)
+        explicit_zone="${1#--zone=}"
+        ;;
+      -*)
+        die "Unknown option for teardown: $1"
+        ;;
+      *)
+        [[ -z "$target_vm" ]] || die "Unexpected extra argument for teardown: $1"
+        target_vm="$1"
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "$target_vm" ]] || die "Usage: bash scripts/gcp-fleet.sh teardown <vm-name> [--zone <zone>] --yes"
+  [[ "$confirm" == "true" ]] || die "Pass --yes to confirm deleting VM '$target_vm' and releasing its static external IP."
 
   require_gcloud
-  load_fleet
 
-  local i zone="" region=""
-  for (( i = 0; i < ${#FLEET_VMS[@]}; i++ )); do
-    if [[ "${FLEET_VMS[$i]}" == "$target_vm" ]]; then
-      zone="${FLEET_ZONES[$i]}"
-      region="${zone%-*}"
-      break
-    fi
-  done
-  [[ -n "$zone" ]] || die "VM '$target_vm' not found in deploy/gcp-proxy/fleet.conf."
+  local zone="" region=""
+  if [[ -n "$explicit_zone" ]]; then
+    [[ "$explicit_zone" =~ ^[a-z]+-[a-z]+[0-9]+-[a-z]$ ]] || die "Invalid --zone: $explicit_zone"
+    zone="$explicit_zone"
+  else
+    load_fleet
+    local i
+    for (( i = 0; i < ${#FLEET_VMS[@]}; i++ )); do
+      if [[ "${FLEET_VMS[$i]}" == "$target_vm" ]]; then
+        zone="${FLEET_ZONES[$i]}"
+        break
+      fi
+    done
+    [[ -n "$zone" ]] || die "VM '$target_vm' not found in fleet.conf. Pass --zone <zone> explicitly (e.g. --zone asia-northeast1-b)."
+  fi
+  region="${zone%-*}"
 
   local ext_ip=""
   ext_ip="$(gcloud compute instances describe "$target_vm" --zone="$zone" --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null || true)"
@@ -807,12 +990,12 @@ do_teardown() {
   done <<< "$addr_lines"
 
   rm -f -- "$nodes_dir/${target_vm}.env"
-  printf '[OK] Teardown complete for %s. Remove its line from fleet.conf and run build-sub to refresh Clash Verge.\n' "$target_vm"
+  printf '[OK] Teardown complete for %s (%s).\n' "$target_vm" "$zone"
 }
 
 case "$action" in
   init)
-    do_init
+    do_init "$@"
     ;;
   provision)
     do_provision "$@"

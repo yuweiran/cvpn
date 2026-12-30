@@ -38,6 +38,11 @@ function Read-DotEnv {
         REALITY_HANDSHAKE_PORT = '443'
         NODE_NAME              = 'GCP-REALITY'
         LOG_LEVEL              = 'warn'
+        HY2_ENABLED            = 'true'
+        HY2_PORT               = '443'
+        HY2_SNI                = ''
+        HY2_UP_MBPS            = '50'
+        HY2_DOWN_MBPS          = '200'
         SUB_DOMAIN             = ''
         SUB_EMAIL              = ''
         CADDY_IMAGE            = 'caddy:2-alpine'
@@ -94,6 +99,23 @@ function Test-EnvConfig {
     }
     if (@('trace', 'debug', 'info', 'warn', 'error', 'fatal', 'panic') -notcontains $Config['LOG_LEVEL']) {
         throw "LOG_LEVEL is invalid: $($Config['LOG_LEVEL'])"
+    }
+    if (@('true', 'false') -notcontains $Config['HY2_ENABLED']) {
+        throw "HY2_ENABLED must be true or false, got: $($Config['HY2_ENABLED'])"
+    }
+    if ($Config['HY2_ENABLED'] -eq 'true') {
+        Assert-Port -Name 'HY2_PORT' -Value $Config['HY2_PORT']
+        $hy2Sni = if ([string]::IsNullOrWhiteSpace($Config['HY2_SNI'])) { $Config['REALITY_SNI'] } else { $Config['HY2_SNI'] }
+        if ($hy2Sni -notmatch '^[A-Za-z0-9.-]+$' -or -not $hy2Sni.Contains('.')) {
+            throw "HY2_SNI must be a valid domain name, got: $hy2Sni"
+        }
+        $upVal = 0; $downVal = 0
+        if (-not [int]::TryParse($Config['HY2_UP_MBPS'], [ref]$upVal) -or $upVal -lt 1 -or $upVal -gt 10000) {
+            throw "HY2_UP_MBPS must be 1-10000, got: $($Config['HY2_UP_MBPS'])"
+        }
+        if (-not [int]::TryParse($Config['HY2_DOWN_MBPS'], [ref]$downVal) -or $downVal -lt 1 -or $downVal -gt 10000) {
+            throw "HY2_DOWN_MBPS must be 1-10000, got: $($Config['HY2_DOWN_MBPS'])"
+        }
     }
 
     if (-not [string]::IsNullOrWhiteSpace($Config['SUB_DOMAIN'])) {
